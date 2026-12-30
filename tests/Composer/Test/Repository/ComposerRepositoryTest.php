@@ -17,6 +17,7 @@ use Composer\Cache;
 use Composer\FilterList\FilterListEntry;
 use Composer\IO\BufferIO;
 use Composer\IO\NullIO;
+use Composer\Package\BasePackage;
 use Composer\Package\Package;
 use Composer\Json\JsonFile;
 use Composer\Repository\ComposerRepository;
@@ -424,6 +425,58 @@ class ComposerRepositoryTest extends TestCase
         self::assertSame('1.0.0.0', $package->getVersion());
         // 3 versions + the dev-main alias
         self::assertCount(4, $repository->findPackages('fbi-gov/x-files'));
+    }
+
+    public function testLoadPackagesIgnoresEntriesNamedAfterAnotherPackage(): void
+    {
+        $httpDownloader = $this->getHttpDownloaderMock();
+        $httpDownloader->expects(
+            [
+                [
+                    'url' => 'http://example.org/packages.json',
+                    'body' => JsonFile::encode(['metadata-url' => '/p2/%package%.json']),
+                ],
+                [
+                    'url' => 'http://example.org/p2/foo/bar.json',
+                    'body' => JsonFile::encode([
+                        'minified' => 'composer/2.0',
+                        'packages' => ['foo/bar' => [
+                            ['name' => 'Foo/Bar', 'version' => '1.2.0'],
+                            ['version' => '1.1.0'],
+                            ['name' => 'other/lib', 'version' => '1.9.0'],
+                            ['version' => '1.8.0'],
+                        ]],
+                    ]),
+                ],
+                [
+                    'url' => 'http://example.org/p2/foo/bar~dev.json',
+                    'body' => JsonFile::encode([
+                        'packages' => ['foo/bar' => [
+                            ['name' => 'foo/bar', 'version' => 'dev-main'],
+                            ['name' => 'other/lib', 'version' => 'dev-main'],
+                        ]],
+                    ]),
+                ],
+            ],
+            true
+        );
+
+        $repository = new ComposerRepository(
+            ['url' => 'http://example.org/packages.json'],
+            new NullIO(),
+            FactoryMock::createConfig(),
+            $httpDownloader
+        );
+
+        $result = $repository->loadPackages(['foo/bar' => null], BasePackage::STABILITIES, []);
+
+        $packages = [];
+        foreach ($result['packages'] as $package) {
+            $packages[] = $package->getName().' '.$package->getPrettyVersion();
+        }
+
+        self::assertSame(['foo/bar'], $result['namesFound']);
+        self::assertSame(['foo/bar 1.2.0', 'foo/bar 1.1.0', 'foo/bar dev-main'], $packages);
     }
 
     public function testGetSecurityAdvisoriesAssertRepositoryHttpOptionsAreUsed(): void
