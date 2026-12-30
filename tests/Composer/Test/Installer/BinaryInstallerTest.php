@@ -14,6 +14,7 @@ namespace Composer\Test\Installer;
 
 use Composer\Installer\BinaryInstaller;
 use Composer\IO\BufferIO;
+use Composer\Package\Package;
 use Composer\Util\Filesystem;
 use Composer\Test\TestCase;
 use Composer\Util\Platform;
@@ -86,6 +87,205 @@ class BinaryInstallerTest extends TestCase
         $proc->execute($this->binDir.'/binary arg', $output);
         self::assertEquals('', $proc->getErrorOutput());
         self::assertEquals('success arg', $output);
+    }
+
+    /**
+     * @dataProvider provideConflictingFiles
+     */
+    public function testConflictingBinaryOfAnotherPackageIsKept(string $contents): void
+    {
+        $good = $this->createPackageWithBinary('good/tool', 'tool', $contents);
+        $other = $this->createPackageWithBinary('other/tool', 'tool', $contents);
+
+        $installer = new BinaryInstaller($this->io, $this->binDir, 'full', $this->fs);
+        $installer->installBinaries($good, $this->vendorDir.'/good/tool');
+        $proxy = file_get_contents($this->binDir.'/tool');
+        $batProxy = file_get_contents($this->binDir.'/tool.bat');
+
+        $installer->installBinaries($other, $this->vendorDir.'/other/tool');
+        $installer->removeBinaries($other, $this->vendorDir.'/other/tool');
+        $installer->installBinaries($other, $this->vendorDir.'/other/tool');
+
+        self::assertStringEqualsFile($this->binDir.'/tool', $proxy);
+        self::assertStringEqualsFile($this->binDir.'/tool.bat', $batProxy);
+
+        $installer->removeBinaries($good, $this->vendorDir.'/good/tool');
+        self::assertFileDoesNotExist($this->binDir.'/tool');
+        self::assertFileDoesNotExist($this->binDir.'/tool.bat');
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function provideConflictingFiles(): array
+    {
+        return [
+            'php' => ["#!/usr/bin/env php\n<?php echo 'foo';\n"],
+            'shell' => ["#!/bin/sh\necho foo\n"],
+        ];
+    }
+
+    /**
+     * @dataProvider provideInstallPaths
+     */
+    public function testConflictingProjectFileIsKept(bool $withInstallPath): void
+    {
+        $package = $this->createPackageWithBinary('foo/bar', 'bin/console', "#!/usr/bin/env php\n<?php echo 'foo';\n");
+        file_put_contents($this->binDir.'/console', '<?php // project file');
+        file_put_contents($this->binDir.'/console.bat', '@php console');
+
+        $installer = new BinaryInstaller($this->io, $this->binDir, 'full', $this->fs);
+        $installer->removeBinaries($package, $withInstallPath ? $this->vendorDir.'/foo/bar' : null);
+        $installer->installBinaries($package, $this->vendorDir.'/foo/bar');
+
+        self::assertStringEqualsFile($this->binDir.'/console', '<?php // project file');
+        self::assertStringEqualsFile($this->binDir.'/console.bat', '@php console');
+    }
+
+    /**
+     * @requires function symlink
+     */
+    public function testConflictingProjectSymlinkIsKept(): void
+    {
+        $package = $this->createPackageWithBinary('foo/bar', 'console', "#!/usr/bin/env php\n<?php echo 'foo';\n");
+        file_put_contents($this->rootDir.'/console', '<?php // project file');
+        if (!@symlink('../console', $this->binDir.'/console')) {
+            $this->markTestSkipped('Symbolic links are not supported on this platform');
+        }
+
+        $installer = new BinaryInstaller($this->io, $this->binDir, 'auto', $this->fs);
+        $installer->removeBinaries($package, $this->vendorDir.'/foo/bar');
+        $installer->installBinaries($package, $this->vendorDir.'/foo/bar');
+
+        self::assertTrue(is_link($this->binDir.'/console'));
+        self::assertStringEqualsFile($this->rootDir.'/console', '<?php // project file');
+    }
+
+    /**
+     * @dataProvider provideInstallPaths
+     */
+    public function testRemoveBinariesAfterPackageFilesAreGone(bool $withInstallPath): void
+    {
+        $php = $this->createPackageWithBinary('foo/php', "bin/it's php", "<?php echo 'foo';\n");
+        $shell = $this->createPackageWithBinary('foo/50% shell', "bin/it's shell", "#!/bin/sh\necho foo\n");
+
+        $installer = new BinaryInstaller($this->io, $this->binDir, 'full', $this->fs);
+        $installer->installBinaries($php, $this->vendorDir.'/foo/php');
+        $installer->installBinaries($shell, $this->vendorDir.'/foo/50% shell');
+        self::assertCount(4, glob($this->binDir.'/*'));
+
+        $this->fs->removeDirectory($this->vendorDir.'/foo');
+        $installer->removeBinaries($php, $withInstallPath ? $this->vendorDir.'/foo/php' : null);
+        $installer->removeBinaries($shell, $withInstallPath ? $this->vendorDir.'/foo/50% shell' : null);
+        self::assertFileDoesNotExist($this->binDir);
+    }
+
+    /**
+     * @return array<string, array{bool}>
+     */
+    public static function provideInstallPaths(): array
+    {
+        return [
+            'with install path' => [true],
+            'without install path' => [false],
+        ];
+    }
+
+    public function testRemoveBinariesWithRelativeInstallPath(): void
+    {
+        $package = $this->createPackageWithBinary('foo/bar', 'binary', "<?php echo 'foo';\n");
+        $installer = new BinaryInstaller($this->io, $this->binDir, 'full', $this->fs);
+
+        $cwd = getcwd();
+        chdir($this->rootDir);
+        $installer->installBinaries($package, 'vendor/foo/bar/');
+        $installed = file_exists($this->binDir.'/binary');
+        $this->fs->removeDirectory($this->vendorDir.'/foo');
+        $installer->removeBinaries($package, 'vendor/foo/bar/');
+        chdir($cwd);
+
+        self::assertTrue($installed);
+        self::assertFileDoesNotExist($this->binDir);
+    }
+
+    /**
+     * @dataProvider provideProxiesOfOtherVersions
+     */
+    public function testRemoveBinariesRecognizesProxiesOfOtherVersions(string $file, string $contents): void
+    {
+        $package = $this->createPackageWithBinary('foo/bar', 'bin/tool', "<?php echo 'foo';\n");
+        $other = $this->createPackageWithBinary('other/bar', 'bin/tool', "<?php echo 'foo';\n");
+        file_put_contents($this->binDir.'/'.$file, $contents);
+
+        $installer = new BinaryInstaller($this->io, $this->binDir, 'full', $this->fs);
+        $installer->removeBinaries($other, $this->vendorDir.'/other/bar');
+        self::assertStringEqualsFile($this->binDir.'/'.$file, $contents);
+
+        $installer->removeBinaries($package, $this->vendorDir.'/foo/bar');
+        self::assertFileDoesNotExist($this->binDir.'/'.$file);
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function provideProxiesOfOtherVersions(): array
+    {
+        return [
+            '1.0 shell' => ['tool', <<<'EOL'
+#!/usr/bin/env sh
+
+dir=$(d=${0%[/\\]*}; cd "$d"; cd '../vendor/foo/bar/bin' && pwd)
+
+dir=$(echo $dir | sed 's/ /\ /g')
+"${dir}/tool" "$@"
+
+EOL
+            ],
+            '1.10 shell on Windows' => ['tool', <<<'EOL'
+#!/usr/bin/env sh
+
+dir=$(cd "${0%[/\\]*}" > /dev/null; cd "../vendor/foo/bar/bin" && pwd)
+
+"${dir}/tool" "$@"
+
+EOL
+            ],
+            '1.10 bat' => ['tool.bat', "@ECHO OFF\r\nsetlocal DISABLEDELAYEDEXPANSION\r\nSET BIN_TARGET=%~dp0/../vendor/foo/bar/bin/tool\r\nphp \"%BIN_TARGET%\" %*\r\n"],
+            '2.0 php' => ['tool', <<<'EOL'
+#!/usr/bin/env php
+<?php
+
+/**
+ * Proxy PHP file generated by Composer
+ *
+ * This file includes the referenced bin path (../vendor/foo/bar/bin/tool) using eval to remove the shebang if present
+ *
+ * @generated
+ */
+
+$binPath = realpath(__DIR__ . "/" . '../vendor/foo/bar/bin/tool');
+
+EOL
+            ],
+        ];
+    }
+
+    /**
+     * @dataProvider provideInstallPaths
+     * @requires function symlink
+     */
+    public function testRemoveBinariesRemovesBrokenSymlink(bool $withInstallPath): void
+    {
+        $package = $this->createPackageWithBinary('foo/bar', 'bin/tool', "<?php echo 'foo';\n");
+        if (!@symlink('../vendor/foo/bar/bin/tool', $this->binDir.'/tool')) {
+            $this->markTestSkipped('Symbolic links are not supported on this platform');
+        }
+        $this->fs->removeDirectory($this->vendorDir.'/foo');
+
+        $installer = new BinaryInstaller($this->io, $this->binDir, 'auto', $this->fs);
+        $installer->removeBinaries($package, $withInstallPath ? $this->vendorDir.'/foo/bar' : null);
+
+        self::assertFalse(is_link($this->binDir.'/tool'));
     }
 
     /**
@@ -595,6 +795,18 @@ EOL
             'php file with crlf shebang' => ["#!/usr/bin/env php\r\n<?php\n\necho 'success '.\$_SERVER['argv'][1];"],
             'shell script' => ["#!/bin/sh\nprintf 'success %s' \"\$1\"\n"],
         ];
+    }
+
+    private function createPackageWithBinary(string $name, string $bin, string $contents): Package
+    {
+        $package = new Package($name, '1.0.0.0', '1.0.0');
+        $package->setBinaries([$bin]);
+
+        $binPath = $this->vendorDir.'/'.$name.'/'.$bin;
+        $this->fs->ensureDirectoryExists(dirname($binPath));
+        file_put_contents($binPath, $contents);
+
+        return $package;
     }
 
     /**
